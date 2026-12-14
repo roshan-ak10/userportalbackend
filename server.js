@@ -37,6 +37,35 @@ const app = express();
 app.use(express.json());
 app.use(cors());
 
+// --- ADMIN AUTHORIZATION & ISOLATION MIDDLEWARE ---
+const verifyAdmin = async (req, res, next) => {
+  try {
+    const rawEmail =
+      req.headers['x-admin-email'] ||
+      req.query.adminEmail ||
+      req.body.adminEmail ||
+      req.body.createdBy;
+
+    const adminEmail = rawEmail ? String(rawEmail).toLowerCase().trim() : '';
+
+    if (!adminEmail) {
+      return res.status(401).json({ error: "Admin SASTRA ID is required." });
+    }
+
+    const adminUser = await User.findOne({ email: adminEmail });
+    if (!adminUser || adminUser.role !== 'admin') {
+      return res.status(403).json({ error: "Access denied. Admin privileges required." });
+    }
+
+    req.adminEmail = adminUser.email.toLowerCase().trim();
+    req.adminName = adminUser.name;
+    next();
+  } catch (error) {
+    console.error("ADMIN VERIFICATION ERROR:", error);
+    res.status(500).json({ error: "Failed to verify admin privileges." });
+  }
+};
+
 mongoose.connect(process.env.MONGO_URI)
   .then(() => {
     console.log("Connected to MongoDB");
@@ -61,9 +90,6 @@ mongoose.connect(process.env.MONGO_URI)
           session.violationFlag = true; 
           session.violationReason = 'App forcefully closed, backgrounded, or network disconnected';
           await session.save();
-
-          // Optionally, you can automatically generate a 0-score Result document here 
-          // to completely lock them out of the test on the frontend.
         }
       } catch (error) {
         console.error('Error processing dead sessions:', error);
@@ -221,12 +247,13 @@ app.post('/api/login', async (req, res) => {
     if (isMatch) {
       await SessionLog.deleteMany({ email: user.email });
 
-      const newSession = new SessionLog({ userId: user._id , email:user.email });
+      const newSession = new SessionLog({ userId: user._id , email: user.email });
       await newSession.save();
 
       return res.json({
         message: "Login successful",
         role: user.role,
+        email: user.email,
         sessionId: newSession._id, 
         name: user.name
       });
@@ -251,15 +278,16 @@ app.get('/api/users/profile/:email', async (req, res) => {
     res.json({
       name: user.name,
       email: user.email,
+      role: user.role,
       studentClass: user.studentClass || '',
-      year: user.year || ''
+      year: user.year || '',
+      theme: user.theme || 'light'
     });
   } catch (error) {
     console.error("Profile fetch error:", error);
     res.status(500).json({ error: 'Failed to fetch user profile' });
   }
 });
-
 
 // Update User Profile Route
 app.put('/api/users/update', async (req, res) => {
@@ -288,7 +316,7 @@ app.put('/api/users/update', async (req, res) => {
 });
 
 // =========================================================================
-// TEST MANAGEMENT & QUESTION BANK 
+// TEST MANAGEMENT & QUESTION BANK (ADMIN ISOLATED)
 // =========================================================================
 
 app.get('/api/topics', async (req, res) => {
@@ -367,7 +395,8 @@ app.post('/api/questions/bank/single', async (req, res) => {
   }
 });
 
-app.post('/api/tests/generate', async (req, res) => {
+// Create test tagged exclusively with the conducting admin's SASTRA ID
+app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
   const { testName, className, durationMinutes, activeWindowMinutes, topic, rangeStart, rangeEnd, numQuestions } = req.body;
 
   try {
@@ -389,7 +418,9 @@ app.post('/api/tests/generate', async (req, res) => {
       className,
       durationMinutes,
       totalQuestions: poolQuestions.length, 
-      randomQuestionCount: parseInt(numQuestions), 
+      randomQuestionCount: parseInt(numQuestions),
+      createdBy: req.adminEmail,
+      adminName: req.adminName,
       startTime,
       endTime
     });
@@ -407,13 +438,15 @@ app.post('/api/tests/generate', async (req, res) => {
 
     res.status(201).json({ message: "Test created! Pool ready for randomization.", test: newTest });
   } catch (error) {
+    console.error("GENERATE TEST ERROR:", error);
     res.status(500).json({ error: "Failed to generate dynamic test" });
   }
 });
 
-app.get('/api/tests', async (req, res) => {
+// Fetch ONLY tests conducted by the logged-in admin
+app.get('/api/tests', verifyAdmin, async (req, res) => {
   try {
-    const tests = await Test.find().sort({ startTime: -1 });
+    const tests = await Test.find({ createdBy: req.adminEmail }).sort({ startTime: -1 });
     res.status(200).json(tests);
   } catch (error) {
     console.error("FETCH TESTS ERROR:", error);
@@ -421,14 +454,20 @@ app.get('/api/tests', async (req, res) => {
   }
 });
 
-app.put('/api/tests/:id', async (req, res) => {
+// Update ONLY if the test belongs to the logged-in admin
+app.put('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
-    const updatedTest = await Test.findByIdAndUpdate(
-      req.params.id, 
-      req.body, 
+    const updateData = { ...req.body };
+    delete updateData.createdBy; // Prevent ownership transfer
+
+    const updatedTest = await Test.findOneAndUpdate(
+      { _id: req.params.id, createdBy: req.adminEmail }, 
+      updateData, 
       { new: true } 
     );
-    if (!updatedTest) return res.status(404).json({ error: "Test not found" });
+    if (!updatedTest) {
+      return res.status(403).json({ error: "Test not found or you do not have permission to edit it." });
+    }
     res.json({ message: "Test updated successfully", test: updatedTest });
   } catch (error) {
     console.error("UPDATE TEST ERROR:", error);
@@ -436,10 +475,16 @@ app.put('/api/tests/:id', async (req, res) => {
   }
 });
 
-app.delete('/api/tests/:id', async (req, res) => {
+// Delete ONLY if the test belongs to the logged-in admin
+app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
-    const deletedTest = await Test.findByIdAndDelete(req.params.id);
-    if (!deletedTest) return res.status(404).json({ error: "Test not found" });
+    const deletedTest = await Test.findOneAndDelete({
+      _id: req.params.id,
+      createdBy: req.adminEmail
+    });
+    if (!deletedTest) {
+      return res.status(403).json({ error: "Test not found or you do not have permission to delete it." });
+    }
     
     const collections = await mongoose.connection.db.listCollections().toArray();
     const standardModels = ['tests', 'sessionlogs', 'users', 'results', 'otps', 'attemptlogs'];
@@ -449,6 +494,9 @@ app.delete('/api/tests/:id', async (req, res) => {
       const DynamicModel = getQuestionModel(col.name);
       await DynamicModel.deleteMany({ testId: req.params.id });
     }
+
+    // Also remove results tied to this deleted test
+    await Result.deleteMany({ testId: req.params.id });
 
     res.json({ message: "Test and associated questions deleted successfully" });
   } catch (error) {
@@ -602,6 +650,7 @@ app.post('/api/results/heartbeat', async (req, res) => {
   }
 });
 
+// Save student result and link it to the admin who created the test
 app.post('/api/results', async (req, res) => {
   const { testId, studentName, studentEmail, score, totalQuestions, answers } = req.body;
 
@@ -637,7 +686,14 @@ app.post('/api/results', async (req, res) => {
     }
 
     const newResult = new Result({
-      testId, studentName, studentEmail, score, totalQuestions, answers
+      testId,
+      testName: test.testName,
+      conductedBy: test.createdBy, // Links submission strictly to the conducting admin
+      studentName,
+      studentEmail,
+      score,
+      totalQuestions,
+      answers
     });
     
     await newResult.save();
@@ -648,9 +704,15 @@ app.post('/api/results', async (req, res) => {
   }
 });
 
-app.get('/api/results', async (req, res) => {
+// Fetch ONLY results for tests conducted by the logged-in admin
+app.get('/api/results', verifyAdmin, async (req, res) => {
   try {
-    const results = await Result.find()
+    const query = { conductedBy: req.adminEmail };
+    if (req.query.testId) {
+      query.testId = req.query.testId;
+    }
+
+    const results = await Result.find(query)
       .populate('testId', 'testName className') 
       .sort({ submittedAt: -1 }); 
       

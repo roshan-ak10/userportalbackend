@@ -5,7 +5,7 @@ const userSchema = new mongoose.Schema({
   name: { type: String, required: true },
   email: { type: String, required: true, unique: true },
   password: { type: String, required: true },
-  role: { type: String, default: 'student' },
+  role: { type: String, enum: ['student', 'admin'], default: 'student' },
   
   // --- NEW FIELDS ADDED FOR SIDEBAR PROFILE ---
   studentClass: { type: String, default: '' },
