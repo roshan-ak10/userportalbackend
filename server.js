@@ -116,7 +116,8 @@ app.post('/api/send-otp', async (req, res) => {
   const { email } = req.body;
   try {
     const domain = email.split('@')[1];
-    if (domain !== 'sastra.ac.in' && domain !== 'src.sastra.ac.in') {
+    const allowedTestEmails = ['roshankrishnaraj10@gmail.com'];
+    if (domain !== 'sastra.ac.in' && domain !== 'src.sastra.ac.in' && !allowedTestEmails.includes(email.toLowerCase().trim())) {
       return res.status(400).json({ error: "Access restricted. Please use your official university email ID." });
     }
 
