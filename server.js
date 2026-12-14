@@ -704,6 +704,29 @@ app.post('/api/results', async (req, res) => {
   }
 });
 
+// TEMPORARY MIGRATION ROUTE: Syncs conductedBy on all existing results from their parent Test
+app.get('/api/migrate-results', async (req, res) => {
+  try {
+    const allTests = await Test.find({ createdBy: { $exists: true, $ne: '' } });
+    let totalUpdated = 0;
+
+    for (const test of allTests) {
+      const updateRes = await Result.updateMany(
+        { testId: test._id },
+        { $set: { conductedBy: test.createdBy.toLowerCase().trim() } }
+      );
+      totalUpdated += updateRes.modifiedCount;
+    }
+
+    res.json({
+      message: `Sync complete! Updated ${totalUpdated} student result records across ${allTests.length} tests.`
+    });
+  } catch (error) {
+    console.error("MIGRATION ERROR:", error);
+    res.status(500).json({ error: "Failed to migrate results" });
+  }
+});
+
 // Fetch ONLY results for tests conducted by the logged-in admin
 app.get('/api/results', verifyAdmin, async (req, res) => {
   try {
