@@ -312,12 +312,12 @@ app.put('/api/users/update', async (req, res) => {
 // TEST MANAGEMENT & SINGLE 'questions' COLLECTION (ADMIN ISOLATED)
 // =========================================================================
 
-// Fetch ONLY topics uploaded by the logged-in admin from the single 'questions' collection
+// 1. Fetch ONLY topics uploaded by the logged-in admin
 app.get('/api/topics', verifyAdmin, async (req, res) => {
   try {
     const topics = await Question.distinct('topic', {
       uploadedBy: req.adminEmail,
-      testId: { $exists: false }
+      testId: null
     });
 
     res.status(200).json(topics);
@@ -327,7 +327,8 @@ app.get('/api/topics', verifyAdmin, async (req, res) => {
   }
 });
 
-// Upload Excel file into the single 'questions' collection with uploadedBy
+// 2. Upload Excel file: stores all rows inside one document's questions[] array
+// (If the topic already exists for this admin, appends to that file's array)
 app.post('/api/questions/bank/bulk', memoryUpload.single('file'), verifyAdmin, async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: "No file uploaded" });
@@ -347,20 +348,22 @@ app.post('/api/questions/bank/bulk', memoryUpload.single('file'), verifyAdmin, a
     const questionsArray = data.map(row => {
       const keys = Object.keys(row);
       return {
-        topic: topic,
-        uploadedBy: req.adminEmail,
-        questionText: String(row[keys[1]]), 
+        questionText: String(row[keys[1]]),
         options: [
-          String(row[keys[2]]), 
-          String(row[keys[3]]), 
-          String(row[keys[4]]), 
-          String(row[keys[5]])  
+          String(row[keys[2]]),
+          String(row[keys[3]]),
+          String(row[keys[4]]),
+          String(row[keys[5]])
         ],
         correctAnswer: String(row[keys[6]])
       };
     });
 
-    await Question.insertMany(questionsArray);
+    await Question.findOneAndUpdate(
+      { topic, uploadedBy: req.adminEmail, testId: null },
+      { $push: { questions: { $each: questionsArray } } },
+      { upsert: true, new: true }
+    );
 
     res.json({ message: `Successfully added ${questionsArray.length} questions to '${topic}'!` });
   } catch (error) {
@@ -369,60 +372,63 @@ app.post('/api/questions/bank/bulk', memoryUpload.single('file'), verifyAdmin, a
   }
 });
 
-// Add single question into the single 'questions' collection with uploadedBy
+// 3. Add a single question into the admin's topic document
 app.post('/api/questions/bank/single', verifyAdmin, async (req, res) => {
   try {
     const { topic, questionText, options, correctAnswer } = req.body;
-    
+
     if (!topic || !questionText || !options || options.length !== 4 || !correctAnswer) {
       return res.status(400).json({ error: "Please fill out all fields completely." });
     }
 
-    const newQuestion = new Question({
-      topic: String(topic).trim(),
-      uploadedBy: req.adminEmail,
-      questionText,
-      options,
-      correctAnswer
-    });
+    const cleanTopic = String(topic).trim();
 
-    await newQuestion.save();
-    res.status(201).json({ message: `Question successfully added to '${topic}'!` });
+    await Question.findOneAndUpdate(
+      { topic: cleanTopic, uploadedBy: req.adminEmail, testId: null },
+      { $push: { questions: { questionText, options, correctAnswer } } },
+      { upsert: true, new: true }
+    );
+
+    res.status(201).json({ message: `Question successfully added to '${cleanTopic}'!` });
   } catch (error) {
     console.error("SINGLE UPLOAD ERROR:", error);
     res.status(500).json({ error: "Failed to add manual question." });
   }
 });
 
-// Create test pulling ONLY from questions uploaded by this admin
+// 4. Generate test: slices the requested range and saves ONE test snapshot document
 app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
   const { testName, className, durationMinutes, activeWindowMinutes, topic, rangeStart, rangeEnd, numQuestions } = req.body;
 
   try {
     const cleanTopic = String(topic || '').trim();
     const startIdx = Math.max(0, parseInt(rangeStart) - 1);
-    const limitAmount = parseInt(rangeEnd) - startIdx;
-    
-    const poolQuestions = await Question.find({
+    const endIdx = parseInt(rangeEnd);
+
+    const topicFile = await Question.findOne({
       topic: cleanTopic,
       uploadedBy: req.adminEmail,
-      testId: { $exists: false }
-    })
-      .skip(startIdx)
-      .limit(limitAmount);
-    
+      testId: null
+    });
+
+    if (!topicFile) {
+      return res.status(404).json({ error: `Topic '${cleanTopic}' not found in your account.` });
+    }
+
+    const poolQuestions = topicFile.questions.slice(startIdx, endIdx);
+
     if (poolQuestions.length < parseInt(numQuestions)) {
       return res.status(400).json({ error: `Only found ${poolQuestions.length} questions in your '${cleanTopic}' topic within this range.` });
     }
 
     const startTime = new Date();
-    const endTime = new Date(startTime.getTime() + (activeWindowMinutes) * 60000);
+    const endTime = new Date(startTime.getTime() + activeWindowMinutes * 60000);
 
     const newTest = new Test({
       testName,
       className,
       durationMinutes,
-      totalQuestions: poolQuestions.length, 
+      totalQuestions: poolQuestions.length,
       randomQuestionCount: parseInt(numQuestions),
       createdBy: req.adminEmail,
       adminName: req.adminName,
@@ -431,16 +437,16 @@ app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
     });
     await newTest.save();
 
-    const testQuestions = poolQuestions.map(q => ({
-      testId: newTest._id,
-      topic: q.topic,
+    await Question.create({
+      topic: cleanTopic,
       uploadedBy: req.adminEmail,
-      questionText: q.questionText,
-      options: q.options,
-      correctAnswer: q.correctAnswer
-    }));
-    
-    await Question.insertMany(testQuestions);
+      testId: newTest._id,
+      questions: poolQuestions.map(q => ({
+        questionText: q.questionText,
+        options: q.options,
+        correctAnswer: q.correctAnswer
+      }))
+    });
 
     res.status(201).json({ message: "Test created! Pool ready for randomization.", test: newTest });
   } catch (error) {
@@ -465,27 +471,26 @@ app.get('/api/tests', verifyAdmin, async (req, res) => {
   }
 });
 
-// Update ONLY if the test belongs to the logged-in admin
-app.put('/api/tests/:id', verifyAdmin, async (req, res) => {
+// 5. Delete test: removes the single embedded question document for that testId
+app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
-    const updateData = { ...req.body };
-    delete updateData.createdBy;
-
-    const updatedTest = await Test.findOneAndUpdate(
-      { _id: req.params.id, createdBy: req.adminEmail }, 
-      updateData, 
-      { new: true } 
-    );
-    if (!updatedTest) {
-      return res.status(403).json({ error: "Test not found or you do not have permission to edit it." });
+    const deletedTest = await Test.findOneAndDelete({
+      _id: req.params.id,
+      createdBy: req.adminEmail
+    });
+    if (!deletedTest) {
+      return res.status(403).json({ error: "Test not found or you do not have permission to delete it." });
     }
-    res.json({ message: "Test updated successfully", test: updatedTest });
+
+    await Question.deleteOne({ testId: req.params.id });
+    await Result.deleteMany({ testId: req.params.id });
+
+    res.json({ message: "Test and associated questions deleted successfully" });
   } catch (error) {
-    console.error("UPDATE TEST ERROR:", error);
-    res.status(500).json({ error: "Failed to update test" });
+    console.error("DELETE TEST ERROR:", error);
+    res.status(500).json({ error: "Failed to delete test" });
   }
 });
-
 // Delete ONLY if the test belongs to the logged-in admin
 app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
@@ -594,8 +599,8 @@ app.get('/api/start-test/:testId', async (req, res) => {
     }
 
     // Fetch questions directly from the single 'questions' collection
-    let allQuestions = await Question.find({ testId });
-
+    const questionDoc = await Question.findOne({ testId });
+    let allQuestions = questionDoc ? questionDoc.questions.map(q => q.toObject()) : [];
     for (let i = allQuestions.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [allQuestions[i], allQuestions[j]] = [allQuestions[j], allQuestions[i]];
