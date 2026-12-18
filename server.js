@@ -14,13 +14,13 @@ const cors = require('cors');
 require('dotenv').config();
 
 const Test = require('./models/Test');
-const getQuestionModel = require('./models/Question');
+const Question = require('./models/Question'); // Single 'questions' collection
 const SessionLog = require('./models/SessionLog');
 const User = require('./models/User'); 
 const Result = require('./models/Result');
 const OTP = require('./models/OTP');
 
-// --- UPDATED ATTEMPT LOG MODEL (Now Supports Anti-Cheat Heartbeats) ---
+// --- UPDATED ATTEMPT LOG MODEL (Supports Anti-Cheat Heartbeats) ---
 const attemptSchema = new mongoose.Schema({
   testId: String,
   studentEmail: String,
@@ -31,7 +31,7 @@ const attemptSchema = new mongoose.Schema({
   violationReason: String
 });
 const AttemptLog = mongoose.models.AttemptLog || mongoose.model('AttemptLog', attemptSchema);
-// ------------------------------------------------------
+// ------------------------------------------------------------------
 
 const app = express();
 app.use(express.json());
@@ -42,9 +42,9 @@ const verifyAdmin = async (req, res, next) => {
   try {
     const rawEmail =
       req.headers['x-admin-email'] ||
-      req.query.adminEmail ||
-      req.body.adminEmail ||
-      req.body.createdBy;
+      req.query?.adminEmail ||
+      req.body?.adminEmail ||
+      req.body?.createdBy;
 
     const adminEmail = rawEmail ? String(rawEmail).toLowerCase().trim() : '';
 
@@ -73,8 +73,7 @@ mongoose.connect(process.env.MONGO_URI)
     const PORT = process.env.PORT || 5000;
     app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
 
-    // --- NEW: ANTI-CHEAT BACKGROUND MONITOR ---
-    // Runs every 30 seconds to catch students who force-closed the app
+    // --- ANTI-CHEAT BACKGROUND MONITOR ---
     setInterval(async () => {
       const twentySecondsAgo = new Date(Date.now() - 20000);
       try {
@@ -85,7 +84,6 @@ mongoose.connect(process.env.MONGO_URI)
 
         for (const session of deadSessions) {
           console.log(`[ANTI-CHEAT] Auto-submitting abandoned test for ${session.studentEmail}`);
-          
           session.status = 'submitted';
           session.violationFlag = true; 
           session.violationReason = 'App forcefully closed, backgrounded, or network disconnected';
@@ -183,7 +181,7 @@ app.post('/api/forgot-password-otp', async (req, res) => {
     await newOTP.save();
 
     const scriptUrl = "https://script.google.com/macros/s/AKfycbzO-QawDwPgLgJPJxWKLbrS0xCnPiXAZ1b0phRt_S7aWfUBJOCWMpPcunlsUft5BU4/exec"; 
-    const emailResponse = await fetch(scriptUrl, {
+    await fetch(scriptUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify({
@@ -267,9 +265,7 @@ app.post('/api/login', async (req, res) => {
   }
 });
 
-// --- SIDEBAR PROFILE & RESULTS ROUTES ---
-
-// 1. Get user profile details
+// --- SIDEBAR PROFILE ROUTES ---
 app.get('/api/users/profile/:email', async (req, res) => {
   try {
     const user = await User.findOne({ email: req.params.email });
@@ -290,23 +286,19 @@ app.get('/api/users/profile/:email', async (req, res) => {
   }
 });
 
-// Update User Profile Route
 app.put('/api/users/update', async (req, res) => {
   try {
     const { email, studentClass, year, theme } = req.body;
 
-    // Find the user by email
     const user = await User.findOne({ email });
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    // Update only the fields that were sent in the request
     if (studentClass !== undefined) user.studentClass = studentClass;
     if (year !== undefined) user.year = year;
     if (theme !== undefined) user.theme = theme;
 
-    // Save the updated user to MongoDB
     await user.save();
 
     res.json({ message: 'Profile updated successfully', user });
@@ -317,16 +309,16 @@ app.put('/api/users/update', async (req, res) => {
 });
 
 // =========================================================================
-// TEST MANAGEMENT & QUESTION BANK (ADMIN ISOLATED)
+// TEST MANAGEMENT & SINGLE 'questions' COLLECTION (ADMIN ISOLATED)
 // =========================================================================
 
-app.get('/api/topics', async (req, res) => {
+// Fetch ONLY topics uploaded by the logged-in admin from the single 'questions' collection
+app.get('/api/topics', verifyAdmin, async (req, res) => {
   try {
-    const collections = await mongoose.connection.db.listCollections().toArray();
-    const standardModels = ['tests', 'sessionlogs', 'users', 'results', 'otps', 'attemptlogs'];
-    const topics = collections
-      .map(col => col.name)
-      .filter(name => !standardModels.includes(name) && !name.startsWith('system.'));
+    const topics = await Question.distinct('topic', {
+      uploadedBy: req.adminEmail,
+      testId: { $exists: false }
+    });
 
     res.status(200).json(topics);
   } catch (error) {
@@ -335,21 +327,28 @@ app.get('/api/topics', async (req, res) => {
   }
 });
 
-app.post('/api/questions/bank/bulk', memoryUpload.single('file'), async (req, res) => {
+// Upload Excel file into the single 'questions' collection with uploadedBy
+app.post('/api/questions/bank/bulk', memoryUpload.single('file'), verifyAdmin, async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: "No file uploaded" });
 
-    const { topic } = req.body; 
+    const rawTopic = req.body?.topic;
+    const topic = rawTopic ? String(rawTopic).trim() : '';
     if (!topic) return res.status(400).json({ error: "Topic is required to bank questions." });
 
     const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
     const sheetName = workbook.SheetNames[0];
     const data = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName]);
 
+    if (!data || data.length === 0) {
+      return res.status(400).json({ error: "The uploaded Excel file is empty." });
+    }
+
     const questionsArray = data.map(row => {
       const keys = Object.keys(row);
       return {
-        topic: topic, 
+        topic: topic,
+        uploadedBy: req.adminEmail,
         questionText: String(row[keys[1]]), 
         options: [
           String(row[keys[2]]), 
@@ -361,17 +360,17 @@ app.post('/api/questions/bank/bulk', memoryUpload.single('file'), async (req, re
       };
     });
 
-    const DynamicCollection = getQuestionModel(topic);
-    await DynamicCollection.insertMany(questionsArray);
+    await Question.insertMany(questionsArray);
 
-    res.json({ message: `Successfully added ${questionsArray.length} questions to the ${topic} table!` });
+    res.json({ message: `Successfully added ${questionsArray.length} questions to '${topic}'!` });
   } catch (error) {
     console.error("BANK UPLOAD ERROR:", error);
     res.status(500).json({ error: "Failed to upload to the question bank." });
   }
 });
 
-app.post('/api/questions/bank/single', async (req, res) => {
+// Add single question into the single 'questions' collection with uploadedBy
+app.post('/api/questions/bank/single', verifyAdmin, async (req, res) => {
   try {
     const { topic, questionText, options, correctAnswer } = req.body;
     
@@ -379,10 +378,9 @@ app.post('/api/questions/bank/single', async (req, res) => {
       return res.status(400).json({ error: "Please fill out all fields completely." });
     }
 
-    const DynamicCollection = getQuestionModel(topic);
-    
-    const newQuestion = new DynamicCollection({
-      topic,
+    const newQuestion = new Question({
+      topic: String(topic).trim(),
+      uploadedBy: req.adminEmail,
       questionText,
       options,
       correctAnswer
@@ -396,19 +394,25 @@ app.post('/api/questions/bank/single', async (req, res) => {
   }
 });
 
-// Create test tagged exclusively with the conducting admin's SASTRA ID
+// Create test pulling ONLY from questions uploaded by this admin
 app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
   const { testName, className, durationMinutes, activeWindowMinutes, topic, rangeStart, rangeEnd, numQuestions } = req.body;
 
   try {
+    const cleanTopic = String(topic || '').trim();
     const startIdx = Math.max(0, parseInt(rangeStart) - 1);
     const limitAmount = parseInt(rangeEnd) - startIdx;
     
-    const DynamicCollection = getQuestionModel(topic);
-    const poolQuestions = await DynamicCollection.find({ testId: { $exists: false } }).skip(startIdx).limit(limitAmount);
+    const poolQuestions = await Question.find({
+      topic: cleanTopic,
+      uploadedBy: req.adminEmail,
+      testId: { $exists: false }
+    })
+      .skip(startIdx)
+      .limit(limitAmount);
     
     if (poolQuestions.length < parseInt(numQuestions)) {
-      return res.status(400).json({ error: `Only found ${poolQuestions.length} questions in this range.` });
+      return res.status(400).json({ error: `Only found ${poolQuestions.length} questions in your '${cleanTopic}' topic within this range.` });
     }
 
     const startTime = new Date();
@@ -430,12 +434,13 @@ app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
     const testQuestions = poolQuestions.map(q => ({
       testId: newTest._id,
       topic: q.topic,
+      uploadedBy: req.adminEmail,
       questionText: q.questionText,
       options: q.options,
       correctAnswer: q.correctAnswer
     }));
     
-    await DynamicCollection.insertMany(testQuestions);
+    await Question.insertMany(testQuestions);
 
     res.status(201).json({ message: "Test created! Pool ready for randomization.", test: newTest });
   } catch (error) {
@@ -444,10 +449,15 @@ app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
   }
 });
 
-// Fetch ONLY tests conducted by the logged-in admin
+// Fetch ONLY active (unexpired) tests conducted by the logged-in admin
 app.get('/api/tests', verifyAdmin, async (req, res) => {
   try {
-    const tests = await Test.find({ createdBy: req.adminEmail }).sort({ startTime: -1 });
+    const currentTime = new Date();
+    const tests = await Test.find({
+      createdBy: req.adminEmail,
+      endTime: { $gt: currentTime }
+    }).sort({ startTime: -1 });
+
     res.status(200).json(tests);
   } catch (error) {
     console.error("FETCH TESTS ERROR:", error);
@@ -459,7 +469,7 @@ app.get('/api/tests', verifyAdmin, async (req, res) => {
 app.put('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
     const updateData = { ...req.body };
-    delete updateData.createdBy; // Prevent ownership transfer
+    delete updateData.createdBy;
 
     const updatedTest = await Test.findOneAndUpdate(
       { _id: req.params.id, createdBy: req.adminEmail }, 
@@ -487,16 +497,8 @@ app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
       return res.status(403).json({ error: "Test not found or you do not have permission to delete it." });
     }
     
-    const collections = await mongoose.connection.db.listCollections().toArray();
-    const standardModels = ['tests', 'sessionlogs', 'users', 'results', 'otps', 'attemptlogs'];
-    const topicCollections = collections.filter(c => !standardModels.includes(c.name) && !c.name.startsWith('system.'));
-
-    for (let col of topicCollections) {
-      const DynamicModel = getQuestionModel(col.name);
-      await DynamicModel.deleteMany({ testId: req.params.id });
-    }
-
-    // Also remove results tied to this deleted test
+    // Delete all questions cloned for this test directly from 'questions'
+    await Question.deleteMany({ testId: req.params.id });
     await Result.deleteMany({ testId: req.params.id });
 
     res.json({ message: "Test and associated questions deleted successfully" });
@@ -569,7 +571,6 @@ app.get('/api/start-test/:testId', async (req, res) => {
 
       let attempt = await AttemptLog.findOne({ testId, studentEmail: email });
       
-      // Prevent re-entry if they were auto-submitted for cheating
       if (attempt && attempt.violationFlag) {
         return res.status(403).json({ message: "Exam locked due to academic integrity violation." });
       }
@@ -592,19 +593,8 @@ app.get('/api/start-test/:testId', async (req, res) => {
       remainingSeconds = Math.floor(remainingMilliseconds / 1000);
     }
 
-    let allQuestions = [];
-    const collections = await mongoose.connection.db.listCollections().toArray();
-    const standardModels = ['tests', 'sessionlogs', 'users', 'results', 'otps', 'attemptlogs'];
-    const topicCollections = collections.filter(c => !standardModels.includes(c.name) && !c.name.startsWith('system.'));
-
-    for (let col of topicCollections) {
-      const DynamicModel = getQuestionModel(col.name);
-      const questions = await DynamicModel.find({ testId });
-      if (questions.length > 0) {
-        allQuestions = questions;
-        break; 
-      }
-    }
+    // Fetch questions directly from the single 'questions' collection
+    let allQuestions = await Question.find({ testId });
 
     for (let i = allQuestions.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
@@ -634,12 +624,11 @@ app.get('/api/start-test/:testId', async (req, res) => {
   }
 });
 
-// --- NEW: HEARTBEAT ROUTE ---
+// --- HEARTBEAT ROUTE ---
 app.post('/api/results/heartbeat', async (req, res) => {
   const { testId, studentEmail } = req.body;
   
   try {
-    // Ping updates the last active timestamp to prevent auto-submission
     await AttemptLog.updateOne(
       { testId, studentEmail, status: 'in-progress' },
       { $set: { lastActiveAt: new Date() } }
@@ -673,8 +662,6 @@ app.post('/api/results', async (req, res) => {
           error: "Exam rejected. You exceeded the absolute server-enforced time limit." 
         });
       }
-      
-      // Update attempt status to clear the heartbeat monitor
       attempt.status = 'submitted';
       await attempt.save();
     }
@@ -689,7 +676,7 @@ app.post('/api/results', async (req, res) => {
     const newResult = new Result({
       testId,
       testName: test.testName,
-      conductedBy: test.createdBy, // Links submission strictly to the conducting admin
+      conductedBy: test.createdBy,
       studentName,
       studentEmail,
       score,
