@@ -491,27 +491,6 @@ app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
     res.status(500).json({ error: "Failed to delete test" });
   }
 });
-// Delete ONLY if the test belongs to the logged-in admin
-app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
-  try {
-    const deletedTest = await Test.findOneAndDelete({
-      _id: req.params.id,
-      createdBy: req.adminEmail
-    });
-    if (!deletedTest) {
-      return res.status(403).json({ error: "Test not found or you do not have permission to delete it." });
-    }
-    
-    // Delete all questions cloned for this test directly from 'questions'
-    await Question.deleteMany({ testId: req.params.id });
-    await Result.deleteMany({ testId: req.params.id });
-
-    res.json({ message: "Test and associated questions deleted successfully" });
-  } catch (error) {
-    console.error("DELETE TEST ERROR:", error);
-    res.status(500).json({ error: "Failed to delete test" });
-  }
-});
 
 // =========================================================================
 // EXAM TAKING & SUBMISSION (STUDENT FACING)
@@ -598,9 +577,13 @@ app.get('/api/start-test/:testId', async (req, res) => {
       remainingSeconds = Math.floor(remainingMilliseconds / 1000);
     }
 
-    // Fetch questions directly from the single 'questions' collection
+    // Fetch the single embedded question document for this test
     const questionDoc = await Question.findOne({ testId });
-    let allQuestions = questionDoc ? questionDoc.questions.map(q => q.toObject()) : [];
+    if (!questionDoc || !questionDoc.questions || questionDoc.questions.length === 0) {
+      return res.status(404).json({ message: "No questions found for this test." });
+    }
+
+    let allQuestions = questionDoc.questions.map(q => (q.toObject ? q.toObject() : q));
     for (let i = allQuestions.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [allQuestions[i], allQuestions[j]] = [allQuestions[j], allQuestions[i]];
@@ -609,11 +592,10 @@ app.get('/api/start-test/:testId', async (req, res) => {
     const limit = test.randomQuestionCount || test.totalQuestions;
     const selectedQuestions = allQuestions.slice(0, limit);
 
-    const randomizedExam = selectedQuestions.map(q => {
-      const qObj = q.toObject(); 
-      qObj.options = qObj.options.sort(() => 0.5 - Math.random());
-      return qObj;
-    });
+    const randomizedExam = selectedQuestions.map(q => ({
+      ...q,
+      options: [...q.options].sort(() => 0.5 - Math.random())
+    }));
 
     res.status(200).json({
       _id: test._id,
