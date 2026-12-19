@@ -455,13 +455,11 @@ app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
   }
 });
 
-// Fetch ONLY active (unexpired) tests conducted by the logged-in admin
+// Fetch tests conducted by the logged-in admin
 app.get('/api/tests', verifyAdmin, async (req, res) => {
   try {
-    const currentTime = new Date();
     const tests = await Test.find({
-      createdBy: req.adminEmail,
-      endTime: { $gt: currentTime }
+      createdBy: req.adminEmail
     }).sort({ startTime: -1 });
 
     res.status(200).json(tests);
@@ -471,28 +469,30 @@ app.get('/api/tests', verifyAdmin, async (req, res) => {
   }
 });
 
-// 5. Delete test: removes the single embedded question document, results, and attempt logs
 app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
+    const testId = req.params.id;
     const deletedTest = await Test.findOneAndDelete({
-      _id: req.params.id,
+      _id: testId,
       createdBy: req.adminEmail
     });
+
     if (!deletedTest) {
       return res.status(403).json({ error: "Test not found or you do not have permission to delete it." });
     }
 
-    await Question.deleteOne({ testId: req.params.id });
-    await Result.deleteMany({ testId: req.params.id });
-    await AttemptLog.deleteMany({ testId: req.params.id });
+    await Promise.all([
+      Question.deleteMany({ testId }),
+      Result.deleteMany({ testId }),
+      AttemptLog.deleteMany({ testId })
+    ]);
 
-    res.json({ message: "Test and associated questions deleted successfully" });
+    res.json({ message: "All details of the test have been deleted successfully." });
   } catch (error) {
     console.error("DELETE TEST ERROR:", error);
     res.status(500).json({ error: "Failed to delete test" });
   }
 });
-
 // =========================================================================
 // EXAM TAKING & SUBMISSION (STUDENT FACING)
 // =========================================================================
