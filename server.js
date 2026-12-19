@@ -455,11 +455,12 @@ app.post('/api/tests/generate', verifyAdmin, async (req, res) => {
   }
 });
 
-// Fetch tests conducted by the logged-in admin
+// Fetch all tests (active and completed) conducted by the logged-in admin
 app.get('/api/tests', verifyAdmin, async (req, res) => {
   try {
+    const escapedEmail = req.adminEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const tests = await Test.find({
-      createdBy: req.adminEmail
+      createdBy: { $regex: `^\\s*${escapedEmail}\\s*$`, $options: 'i' }
     }).sort({ startTime: -1 });
 
     res.status(200).json(tests);
@@ -469,28 +470,24 @@ app.get('/api/tests', verifyAdmin, async (req, res) => {
   }
 });
 
-app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
+// Update test settings (active tests only)
+app.put('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
-    const testId = req.params.id;
-    const deletedTest = await Test.findOneAndDelete({
-      _id: testId,
-      createdBy: req.adminEmail
-    });
+    const { testName, durationMinutes } = req.body;
+    const updatedTest = await Test.findOneAndUpdate(
+      { _id: req.params.id, createdBy: req.adminEmail },
+      { testName, durationMinutes: parseInt(durationMinutes) },
+      { new: true }
+    );
 
-    if (!deletedTest) {
-      return res.status(403).json({ error: "Test not found or you do not have permission to delete it." });
+    if (!updatedTest) {
+      return res.status(403).json({ error: "Test not found or you do not have permission to edit it." });
     }
 
-    await Promise.all([
-      Question.deleteMany({ testId }),
-      Result.deleteMany({ testId }),
-      AttemptLog.deleteMany({ testId })
-    ]);
-
-    res.json({ message: "All details of the test have been deleted successfully." });
+    res.status(200).json({ message: "Test updated successfully", test: updatedTest });
   } catch (error) {
-    console.error("DELETE TEST ERROR:", error);
-    res.status(500).json({ error: "Failed to delete test" });
+    console.error("UPDATE TEST ERROR:", error);
+    res.status(500).json({ error: "Failed to update test" });
   }
 });
 // =========================================================================
