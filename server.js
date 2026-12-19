@@ -471,7 +471,7 @@ app.get('/api/tests', verifyAdmin, async (req, res) => {
   }
 });
 
-// 5. Delete test: removes the single embedded question document for that testId
+// 5. Delete test: removes the single embedded question document, results, and attempt logs
 app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
   try {
     const deletedTest = await Test.findOneAndDelete({
@@ -484,6 +484,7 @@ app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
 
     await Question.deleteOne({ testId: req.params.id });
     await Result.deleteMany({ testId: req.params.id });
+    await AttemptLog.deleteMany({ testId: req.params.id });
 
     res.json({ message: "Test and associated questions deleted successfully" });
   } catch (error) {
@@ -545,8 +546,15 @@ app.get('/api/start-test/:testId', async (req, res) => {
       return res.status(403).json({ message: "This test has expired and is no longer available." });
     }
 
+    // 1. Validate test questions FIRST before creating an AttemptLog
+    const questionDoc = await Question.findOne({ testId });
+    if (!questionDoc || !questionDoc.questions || questionDoc.questions.length === 0) {
+      return res.status(404).json({ message: "No questions found for this test." });
+    }
+
     let remainingSeconds = test.durationMinutes * 60;
 
+    // 2. Check existing results & create/verify AttemptLog
     if (email) {
       const existingResult = await Result.findOne({ testId, studentEmail: email });
       if (existingResult) {
@@ -577,12 +585,7 @@ app.get('/api/start-test/:testId', async (req, res) => {
       remainingSeconds = Math.floor(remainingMilliseconds / 1000);
     }
 
-    // Fetch the single embedded question document for this test
-    const questionDoc = await Question.findOne({ testId });
-    if (!questionDoc || !questionDoc.questions || questionDoc.questions.length === 0) {
-      return res.status(404).json({ message: "No questions found for this test." });
-    }
-
+    // 3. Shuffle questions & options safely
     let allQuestions = questionDoc.questions.map(q => (q.toObject ? q.toObject() : q));
     for (let i = allQuestions.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
