@@ -490,6 +490,38 @@ app.put('/api/tests/:id', verifyAdmin, async (req, res) => {
     res.status(500).json({ error: "Failed to update test" });
   }
 });
+
+// Delete a test and all of its questions, results, and attempt logs
+app.delete('/api/tests/:id', verifyAdmin, async (req, res) => {
+  try {
+    const testId = req.params.id;
+    if (!mongoose.Types.ObjectId.isValid(testId)) {
+      return res.status(400).json({ error: "Invalid test ID." });
+    }
+
+    const testObjectId = new mongoose.Types.ObjectId(testId);
+    const deletedTest = await Test.findOneAndDelete({
+      _id: testObjectId,
+      createdBy: req.adminEmail
+    });
+
+    if (!deletedTest) {
+      return res.status(403).json({ error: "Test not found or you do not have permission to delete it." });
+    }
+
+    await Promise.all([
+      Question.deleteMany({ testId: testObjectId }),
+      Result.deleteMany({ testId: testObjectId }),
+      AttemptLog.deleteMany({ testId: String(testId) })
+    ]);
+
+    res.json({ message: "All details of the test have been deleted successfully." });
+  } catch (error) {
+    console.error("DELETE TEST ERROR:", error);
+    res.status(500).json({ error: error.message || "Failed to delete test" });
+  }
+});
+
 // =========================================================================
 // EXAM TAKING & SUBMISSION (STUDENT FACING)
 // =========================================================================
