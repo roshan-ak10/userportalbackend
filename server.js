@@ -100,6 +100,9 @@ mongoose.connect(process.env.MONGO_URI)
 // =========================================================================
 // AUTHENTICATION & USER MANAGEMENT
 // =========================================================================
+app.get('/api/health', (req, res) => {
+  res.status(200).json({ status: 'ok', time: new Date().toISOString() });
+});
 
 app.get('/api/users', async (req, res) => {
   try {
